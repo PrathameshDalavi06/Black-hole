@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Gargantua</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden}
+canvas{display:block;width:100vw;height:100vh;background:#000;touch-action:none}
+</style></head><body><canvas id="c"></canvas>
+<script>
+(function(){
+const cv=document.getElementById('c');
+const gl=cv.getContext('webgl',{antialias:true,alpha:false});
+if(!gl){document.body.style.color='#fff';document.body.textContent='WebGL unavailable.';return;}
+
+/* ---------- seeded PRNG ---------- */
+const rnd=(function(s){return function(){s|=0;s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}})(20141107);
+const gs=()=>rnd()+rnd()+rnd()-1.5, TAU=6.2831853;
+const RIN=1.8, ROUT=7.0;
+
+/* vertex = aA(r,phi,h,kind) + aB(seed,tip,len,extra); kinds: 0 disk, 1 lensed halo, 2 shadow, 3 corona */
+const P=[],L=[],H=[];
+const V=(A,r,p,h,k,s,t,l)=>A.push(r,p,h,k,s,t,l,0);
+
+/* shadow sphere (opaque black points, occludes what lies behind) */
+for(let i=0;i<6500;i++){const z=rnd()*2-1,a=rnd()*TAU,q=Math.sqrt(1-z*z);V(P,q*Math.cos(a),z,q*Math.sin(a),2,rnd(),0,0);}
+
+/* accretion disk: banded, spiral density waves */
+const D={r:[],p:[],h:[],s:[]};
+for(let i=0;i<46000;i++){
+  let r,p;
+  for(let n=0;n<8;n++){
+    r=RIN+(ROUT-RIN)*Math.pow(rnd(),1.7); p=rnd()*TAU;
+    if(rnd()<(0.55+0.45*Math.cos(2*p-3.2*Math.log(r)))*(0.65+0.35*Math.cos(r*11)))break;
+  }
+  const h=gs()*(0.025+0.02*r),s=rnd();
+  D.r.push(r);D.p.push(p);D.h.push(h);D.s.push(s);
+  V(P,r,p,h,0,s,0,0);
+}
+/* corona fringe points */
+const C={r:[],p:[],h:[],s:[]};
+for(let i=0;i<6000;i++){
+  const r=ROUT*(0.85+0.75*Math.pow(rnd(),1.5)),p=rnd()*TAU,h=gs()*0.55*(r/ROUT),s=rnd();
+  C.r.push(r);C.p.push(p);C.h.push(h);C.s.push(s);V(P,r,p,h,3,s,0,0);
+}
+/* lensed halo points (back disk bent over & under the shadow) */
+const Hl={r:[],p:[],h:[],s:[]};
+for(let i=0;i<32000;i++){
+  const r=RIN+(ROUT-RIN)*Math.pow(rnd(),2.2),p=rnd()*TAU,h=gs()*0.035,s=rnd();
+  Hl.r.push(r);Hl.p.push(p);Hl.h.push(h);Hl.s.push(s);V(P,r,p,h,1,s,0,0);
+}
+
+/* hair filaments: base + tip vertex */
+function hairs(S,n,k,len){
+  for(let i=0;i<n;i++){
+    const j=(rnd()*S.r.length)|0,l=len*(0.3+rnd());
+    V(H,S.r[j],S.p[j],S.h[j],k,S.s[j],0,l);
+    V(H,S.r[j],S.p[j],S.h[j],k,S.s[j],1,l);
+  }
+}
+hairs(D,11000,0,0.55);hairs(C,3200,3,1.1);hairs(Hl,6500,1,0.5);
+
+/* translucent connecting filaments: link sorted neighbours inside the same band */
+function web(S,n,bandOf,k){
+  const N=S.r.length,idx=Array.from({length:N},(_,i)=>i);
+  const key=i=>bandOf(S.r[i])*10+S.p[i]/TAU;
+  idx.sort((a,b)=>key(a)-key(b));
+  for(let c=0;c<n;c++){
+    const i=(rnd()*(N-60))|0,j=i+3+((rnd()*45)|0),a=idx[i],b=idx[j];
+    if(bandOf(S.r[a])!==bandOf(S.r[b]))continue;
+    if(Math.abs(S.p[a]-S.p[b])>0.5)continue;
+    V(L,S.r[a],S.p[a],S.h[a],k,S.s[a],0,0);
+    V(L,S.r[b],S.p[b],S.h[b],k,S.s[b],0,0);
+  }
+}
+web(D,10000,r=>Math.floor(r*8),0);
+web(Hl,5000,r=>Math.floor((r-RIN)*6),1);
+
+/* ---------- shaders ---------- */
+const VS=`
+attribute vec4 aA;attribute vec4 aB;
+uniform float uT,uPx,uF,uAsp,uTilt,uPass;uniform mat3 uR;
+varying vec3 vC;varying float vA,vSp,vP;
+const float RIN=1.8,ROUT=7.0;
+vec3 ramp(float t){
+  vec3 c0=vec3(.16,.08,.06),c1=vec3(.58,.17,.09),c2=vec3(.93,.42,.13),c3=vec3(1.,.78,.45),c4=vec3(1.,.96,.82);
+  t=clamp(t,0.,1.);
+  if(t<.25)return mix(c0,c1,t/.25);
+  if(t<.5)return mix(c1,c2,(t-.25)/.25);
+  if(t<.75)return mix(c2,c3,(t-.5)/.25);
+  return mix(c3,c4,(t-.75)/.25);
+}
+void main(){
+  float r=aA.x,ph=aA.y,h=aA.z,k=aA.w,sd=aB.x,tip=aB.y,ln=aB.z;
+  vec3 v;float dop=0.,T=0.,sz=0.02;bool sph=false;
+  if(k>1.5&&k<2.5){
+    sph=true;v=uR*(aA.xyz*0.97);sz=0.085;
+  }else if(k>0.5&&k<1.5){
+    float u=clamp((r-RIN)/(ROUT-RIN),0.,1.);
+    float om=2.4*pow(r,-1.5);
+    float th=ph-uT*om*0.8-tip*ln/(1.1+u);
+    float s=sin(th);
+    float rt=1.12+1.1*pow(u,.85)*(1.+3.*uTilt);
+    float rb=1.08+.35*pow(u,.9)*(1.-2.*uTilt);
+    float rho=mix(rb,rt,smoothstep(-.6,.6,s));
+    rho+=h+0.03*sin(th*7.+uT*1.2+sd*6.)*(.3+u)+tip*ln*0.12;
+    v=vec3(rho*cos(th)*(1.+.3*u),rho*s,-0.05);
+    dop=cos(th)*0.7*inversesqrt(r);
+    T=pow(RIN/r,.8)*1.05;sz=0.010+0.014*fract(sd*7.3);
+  }else{
+    float om=2.4*pow(r,-1.5);
+    float a=ph+uT*om-tip*ln/r;
+    float w=sin(a*3.-uT*.9+r*1.7)*.5+sin(a*5.+uT*1.3-r*3.1+sd*6.)*.3+sin(r*4.-uT*1.7)*.2;
+    float hh=h+0.03*r*w;
+    if(k>2.5)hh+=tip*ln*0.6*sign(h+0.0001);
+    v=uR*vec3(r*cos(a),hh,r*sin(a));
+    vec3 vel=uR*vec3(-sin(a),0.,cos(a));
+    dop=vel.z*0.75*inversesqrt(r);
+    T=pow(RIN/min(r,ROUT*1.2),.8);sz=0.012+0.018*fract(sd*7.3);
+    if(k>2.5)sz*=0.8;
+  }
+  dop=clamp(dop,-.7,.7);
+  T*=1.-.35*tip;
+  float br=(.25+.9*pow(clamp(T,0.,1.),1.2))*pow(1.+dop,2.);
+  vC=sph?vec3(0.):ramp(T+dop*.45)*br;
+  float zc=15.-v.z;
+  gl_Position=vec4(v.x*uF/uAsp,v.y*uF,zc*1.0256-2.0513,zc);
+  if(uPass>1.5)gl_Position.z-=0.004*gl_Position.w;
+  gl_PointSize=max(1.3,sz*uPx/zc);
+  vA=uPass<.5?1.:(uPass<1.5?.2:.7*(1.-tip*.9));
+  vP=uPass;
+  vSp=.5+.5*sin(uT*(1.5+3.*fract(sd*13.7))+sd*60.);
+}`;
+const FS=`
+precision mediump float;
+varying vec3 vC;varying float vA,vSp,vP;
+void main(){
+  vec3 c=vC;
+  if(vP<.5){
+    vec2 d=gl_PointCoord-.5;float q=dot(d,d);
+    if(q>.25)discard;
+    c*=(.72+.55*vSp)*(1.-q*1.3);
+    gl_FragColor=vec4(c,1.);
+  }else gl_FragColor=vec4(c,vA);
+}`;
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(o));return o;}
+const pg=gl.createProgram();
+gl.attachShader(pg,sh(gl.VERTEX_SHADER,VS));gl.attachShader(pg,sh(gl.FRAGMENT_SHADER,FS));
+gl.bindAttribLocation(pg,0,'aA');gl.bindAttribLocation(pg,1,'aB');
+gl.linkProgram(pg);if(!gl.getProgramParameter(pg,gl.LINK_STATUS))console.error(gl.getProgramInfoLog(pg));gl.useProgram(pg);
+const U={};['uT','uPx','uF','uAsp','uTilt','uPass','uR'].forEach(n=>U[n]=gl.getUniformLocation(pg,n));
+function buf(a){const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(a),gl.STATIC_DRAW);return{b,n:a.length/8};}
+const BP=buf(P),BL=buf(L),BH=buf(H);
+function bind(o){
+  gl.bindBuffer(gl.ARRAY_BUFFER,o.b);
+  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,4,gl.FLOAT,false,32,0);
+  gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,4,gl.FLOAT,false,32,16);
+}
+
+/* ---------- resize / input ---------- */
+let W=1,Hh=1;
+function resize(){
+  const d=Math.min(window.devicePixelRatio||1,2);
+  W=Math.max(1,Math.floor(innerWidth*d));Hh=Math.max(1,Math.floor(innerHeight*d));
+  cv.width=W;cv.height=Hh;gl.viewport(0,0,W,Hh);
+}
+addEventListener('resize',resize);resize();
+let tx=0,ty=0,cx=0,cy=0;
+addEventListener('pointermove',e=>{tx=e.clientX/innerWidth*2-1;ty=e.clientY/innerHeight*2-1;});
+let paused=false;
+addEventListener('keydown',e=>{if(e.code==='Space'){paused=!paused;e.preventDefault();}});
+
+/* ---------- loop ---------- */
+let t=0,last=performance.now();
+function frame(now){
+  let dt=(now-last)/1000;last=now;if(dt>0.05)dt=0.05;
+  if(!paused)t+=dt;
+  const k=1-Math.exp(-dt*3);cx+=(tx-cx)*k;cy+=(ty-cy)*k;
+  const yaw=0.08*Math.sin(t*0.2)+cx*0.5;
+  const tilt=0.12+0.04*Math.sin(t*0.17)-cy*0.3;
+  const sy=Math.sin(yaw),cyw=Math.cos(yaw),st=Math.sin(tilt),ct=Math.cos(tilt);
+  const R=[cyw,st*sy,-ct*sy, 0,ct,st, sy,-st*cyw,ct*cyw];
+  const asp=W/Hh,F=2.4*Math.min(1,asp/1.7);
+  gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);
+  gl.uniform1f(U.uT,t);gl.uniform1f(U.uPx,F*Hh/2);gl.uniform1f(U.uF,F);
+  gl.uniform1f(U.uAsp,asp);gl.uniform1f(U.uTilt,tilt);gl.uniformMatrix3fv(U.uR,false,R);
+  /* pass 1: opaque depth-tested points */
+  gl.depthMask(true);gl.disable(gl.BLEND);gl.uniform1f(U.uPass,0);
+  bind(BP);gl.drawArrays(gl.POINTS,0,BP.n);
+  /* pass 2: faint connecting webbing */
+  gl.depthMask(false);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE);
+  gl.uniform1f(U.uPass,1);bind(BL);gl.drawArrays(gl.LINES,0,BL.n);
+  /* pass 3: hair filaments with depth bias */
+  gl.uniform1f(U.uPass,2);bind(BH);gl.drawArrays(gl.LINES,0,BH.n);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script></body></html>
