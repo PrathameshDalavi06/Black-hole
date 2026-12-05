@@ -6,7 +6,7 @@ A standalone, zero-dependency WebGL generative art piece depicting an *Interstel
 
 | Full Accretion & Lensing View | Equatorial Shear & Filament Detail | Orbital Parallax Perspective |
 | :---: | :---: | :---: |
-| ![Gargantua View 1](./Gargantula1.png) | ![Gargantua View 2](./Gargantula2.png) | ![Gargantua View 3](./Gargantula3.png) |
+| ![Gargantua View 1](Screenshots/Gargantula1.png) | ![Gargantua View 2](Screenshots/Gargantula2.png) | ![Gargantua View 3](Screenshots/Gargantula3.png) |
 
 ## Features
 
